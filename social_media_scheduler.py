@@ -1,102 +1,294 @@
+"""A text-only, timezone-aware scheduler with opt-in real publishing."""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
 import json
-import time
-from datetime import datetime
 import os
+from pathlib import Path
+import sqlite3
 import sys
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, HTTPRedirectHandler, build_opener
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-# --- Configuration ---
-CONFIG_FILE = 'scheduler_config.json'
+PLATFORMS = {"mastodon", "bluesky", "twitter"}
+UTC = timezone.utc
+CONFIG_FILE = "scheduler_config.json"
 
-def load_schedule():
-    """Loads the posting schedule from the configuration file."""
-    try:
-        with open(CONFIG_FILE, 'r') as f:
-            return json.load(f)
-    except FileNotFoundError:
-        print(f"Error: Configuration file '{CONFIG_FILE}' not found. Please create one.")
-        sys.exit(1)
-    except json.JSONDecodeError:
-        print(f"Error: Invalid JSON format in '{CONFIG_FILE}'.")
-        sys.exit(1)
 
-def get_api_key(platform):
-    """Retrieves the required API key/token from environment variables."""
-    if platform == "mastodon":
-        return os.environ.get('MASTODON_ACCESS_TOKEN')
-    elif platform == "bluesky":
-        # BlueSky commonly uses an application password for bots/apps
-        return os.environ.get('BLUESKY_APP_PASSWORD')
-    elif platform == "twitter":
-        # Placeholder for X/Twitter API
-        return os.environ.get('TWITTER_API_KEY')
-    return None
+@dataclass(frozen=True)
+class Post:
+    id: str
+    platform: str
+    time: datetime
+    content: str
 
-def simulate_post(platform, content):
-    """
-    Simulates posting content to a social media platform via its API.
-    In a real application, this would contain the platform-specific API client logic.
-    """
-    api_key = get_api_key(platform)
-    
-    if not api_key:
-        # Crucial security failure mode: exit if key is missing
-        return f"FAILURE: Missing API Key/Token for {platform}. Set the corresponding environment variable."
+    @property
+    def fingerprint(self):
+        return hashlib.sha256(json.dumps(
+            [self.platform, self.time.isoformat(), self.content],
+            ensure_ascii=False).encode("utf-8")).hexdigest()
 
-    # Use a truncated key prefix for logging, demonstrating the key was loaded without exposing it
-    key_prefix = api_key[:5]
 
-    if platform == "mastodon":
-        # Mastodon API usage simulation (e.g., toot creation)
-        print(f"-> [MASTODON API] Authenticating using token prefix: {key_prefix}...")
-        time.sleep(0.5)
-        return f"SUCCESS: Tooted to Mastodon. Content: '{content[:50]}...'"
-        
-    elif platform == "bluesky":
-        # BlueSky API usage simulation (e.g., creation of 'post')
-        print(f"-> [BLUESKY API] Authenticating with App Password prefix: {key_prefix}...")
-        time.sleep(0.5)
-        return f"SUCCESS: Posted to BlueSky. Content: '{content[:50]}...'"
+def parse_time(value, zone):
+    if not isinstance(value, str):
+        raise ValueError("time must be an ISO 8601 string")
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        # Reject nonexistent or ambiguous wall times rather than guessing at DST.
+        possible = set()
+        for fold in (0, 1):
+            candidate = dt.replace(tzinfo=zone, fold=fold).astimezone(UTC)
+            if candidate.astimezone(zone).replace(tzinfo=None) == dt:
+                possible.add(candidate)
+        if len(possible) != 1:
+            raise ValueError("ambiguous/nonexistent local time; give an explicit UTC offset")
+        return possible.pop()
+    return dt.astimezone(UTC)
 
-    elif platform == "twitter":
-        print(f"-> [TWITTER/X API] Authenticating and sending tweet (Key prefix: {key_prefix})...")
-        time.sleep(0.5)
-        return f"SUCCESS: Posted to Twitter/X. Content: '{content[:50]}...'"
-        
-    else:
-        return f"FAILURE: Unknown platform '{platform}'. Skipping."
 
-def run_scheduler():
-    """Checks the schedule and executes posts that are due."""
-    schedule_data = load_schedule()
-
-    print("--- Social Media Scheduler Initialized ---")
-    
-    current_time = datetime.now()
-    current_time_str = current_time.strftime("%Y-%m-%d %H:%M")
-    print(f"Current System Time: {current_time_str}")
-
-    posts_executed = 0
-    
-    # Process all scheduled items
-    for item in schedule_data.get('scheduled_posts', []):
+def load_schedule(path=CONFIG_FILE):
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("scheduled_posts"), list):
+        raise ValueError("configuration must contain a scheduled_posts array")
+    settings = data.get("settings", {})
+    if not isinstance(settings, dict):
+        raise ValueError("settings must be an object")
+    zone_name = settings.get("timezone", "UTC")
+    if not isinstance(zone_name, str) or not zone_name:
+        raise ValueError("settings.timezone must be a timezone name")
+    zone = ZoneInfo(zone_name)
+    demo_only = settings.get("demo_only", False)
+    if not isinstance(demo_only, bool):
+        raise ValueError("settings.demo_only must be true or false")
+    posts = []
+    seen = set()
+    for index, item in enumerate(data["scheduled_posts"], 1):
         try:
-            # We assume all scheduled posts in the config file are past the current date 
-            # for this simple portfolio demonstration, thus they are 'due'.
-            
-            # If this were a real cron job, we would check: 
-            # scheduled_time = datetime.strptime(item['time'], "%Y-%m-%d %H:%M")
-            # if scheduled_time <= current_time: 
-            
-            print(f"\n[POST DUE] Time: {item['time']} | Platform: {item['platform']}")
-            result = simulate_post(item['platform'], item['content'])
-            print(result)
-            posts_executed += 1
+            if not isinstance(item, dict):
+                raise ValueError("post must be an object")
+            post_id = item["id"]
+            platform = item["platform"]
+            content = item["content"]
+            if not isinstance(post_id, str) or not post_id.strip() or post_id in seen:
+                raise ValueError("id must be nonempty and unique")
+            if platform == "x":
+                platform = "twitter"
+            if not isinstance(platform, str) or platform not in PLATFORMS:
+                raise ValueError("unsupported platform")
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("content must be nonempty text")
+            posts.append(Post(post_id, platform, parse_time(item["time"], zone), content))
+            seen.add(post_id)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise ValueError(f"post #{index}: {exc}") from None
+    return sorted(posts, key=lambda p: (p.time, p.id)), demo_only
 
-        except ValueError as e:
-            print(f"Warning: Skipping malformed schedule item. Error: {e}")
 
-    print(f"\n--- Scheduler Run Complete. {posts_executed} posts attempted. ---")
-    print("In production, successfully posted items would be marked as 'done' in the persistent storage.")
+class PublishError(Exception):
+    """Only safe-to-log error messages; uncertain delivery is never auto-retried."""
+
+    def __init__(self, message, uncertain=False):
+        super().__init__(message)
+        self.uncertain = uncertain
+
+
+def credential(name):
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise PublishError(f"missing environment variable {name}")
+    return value
+
+
+def https_origin(value):
+    parts = urlsplit(value)
+    if (parts.scheme != "https" or not parts.hostname or parts.username or
+            parts.password or parts.query or parts.fragment or parts.path not in ("", "/")):
+        raise PublishError("API server must be an HTTPS origin, e.g. https://mastodon.social")
+    return value.rstrip("/")
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def api_post(url, payload, token=None, headers=None):
+    request_headers = {"Content-Type": "application/json", "Accept": "application/json",
+                       "User-Agent": "Unified-Social-Scheduler/1.1"}
+    if token:
+        request_headers["Authorization"] = "Bearer " + token
+    request_headers.update(headers or {})
+    request = Request(url, data=json.dumps(payload).encode("utf-8"),
+                      headers=request_headers, method="POST")
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=30) as result:
+            response = json.load(result)
+    except HTTPError as exc:
+        # Do not expose response bodies (may include user data or tokens).
+        raise PublishError(f"API returned HTTP {exc.code}", uncertain=(
+            exc.code >= 500 or exc.code in (408, 409) or 300 <= exc.code < 400)) from None
+    except (URLError, TimeoutError, OSError, ValueError) as exc:
+        raise PublishError("API connection failed or response was unreadable",
+                           uncertain=True) from None
+    if not isinstance(response, dict):
+        raise PublishError("unexpected API response", uncertain=True)
+    return response
+
+
+def publish(post, request=api_post):
+    if post.platform == "mastodon":
+        origin = https_origin(credential("MASTODON_BASE_URL"))
+        result = request(origin + "/api/v1/statuses", {"status": post.content},
+                         token=credential("MASTODON_ACCESS_TOKEN"),
+                         headers={"Idempotency-Key": hashlib.sha256(
+                             (post.id + post.fingerprint).encode()).hexdigest()})
+        remote_id = result.get("id")
+    elif post.platform == "bluesky":
+        origin = https_origin(os.environ.get("BLUESKY_PDS_URL", "https://bsky.social"))
+        session = request(origin + "/xrpc/com.atproto.server.createSession",
+                          {"identifier": credential("BLUESKY_HANDLE"),
+                           "password": credential("BLUESKY_APP_PASSWORD")})
+        if not all(isinstance(session.get(k), str) and session[k] for k in ("accessJwt", "did")):
+            raise PublishError("Bluesky authentication response missing session details")
+        result = request(origin + "/xrpc/com.atproto.repo.createRecord",
+                         {"repo": session["did"], "collection": "app.bsky.feed.post",
+                          "record": {"$type": "app.bsky.feed.post", "text": post.content,
+                                     "createdAt": datetime.now(UTC).isoformat().replace("+00:00", "Z")}},
+                         token=session["accessJwt"])
+        remote_id = result.get("uri")
+    elif post.platform == "twitter":
+        result = request("https://api.x.com/2/tweets", {"text": post.content},
+                         token=credential("X_USER_ACCESS_TOKEN"))
+        data = result.get("data")
+        remote_id = data.get("id") if isinstance(data, dict) else None
+    else:
+        raise PublishError("unsupported platform")
+    if not isinstance(remote_id, str) or not remote_id:
+        raise PublishError("API did not return a post ID; verify account before retrying",
+                           uncertain=True)
+    return remote_id
+
+
+def open_state(path):
+    db = sqlite3.connect(path, timeout=30, isolation_level=None)
+    db.execute("""CREATE TABLE IF NOT EXISTS deliveries (
+        id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status TEXT NOT NULL,
+        remote_id TEXT, detail TEXT, updated_at TEXT NOT NULL)""")
+    return db
+
+
+def claim(db, post, retry=False):
+    """Atomically claim a post. Even two invocations cannot claim it together."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        existing = db.execute("SELECT fingerprint, status FROM deliveries WHERE id=?",
+                              (post.id,)).fetchone()
+        if existing and existing[0] != post.fingerprint:
+            raise ValueError(f"{post.id}: ID already used for different content/time/platform")
+        if existing and (not retry or existing[1] not in ("failed", "uncertain")):
+            result = existing[1]
+        else:
+            db.execute("""INSERT OR REPLACE INTO deliveries
+                VALUES (?, ?, 'sending', NULL, NULL, ?)""",
+                (post.id, post.fingerprint, datetime.now(UTC).isoformat()))
+            result = None
+        db.commit()
+        return result
+    except BaseException:
+        db.rollback()
+        raise
+
+
+def finish(db, post, status, remote_id=None, detail=None):
+    db.execute("""UPDATE deliveries SET status=?, remote_id=?, detail=?, updated_at=?
+                 WHERE id=?""",
+               (status, remote_id, detail, datetime.now(UTC).isoformat(), post.id))
+
+
+def run_scheduler(posts, now, db=None, publisher=publish, retry_id=None):
+    due = [p for p in posts if p.time <= now and (retry_id is None or p.id == retry_id)]
+    if retry_id and not due:
+        raise ValueError("retry ID must identify a due post")
+    failed = 0
+    skipped = 0
+    sent = 0
+    for post in due:
+        if db is None:
+            print(f"[DRY RUN] {post.id} | {post.time.isoformat()} | {post.platform} | {post.content}")
+            continue
+        state = claim(db, post, retry=retry_id == post.id)
+        if state:
+            print(f"[SKIP: {state}] {post.id}")
+            skipped += 1
+            if state != "sent":
+                failed += 1
+            continue
+        try:
+            remote_id = publisher(post)
+        except PublishError as exc:
+            status = "uncertain" if exc.uncertain else "failed"
+            finish(db, post, status, detail=str(exc))
+            print(f"[{status.upper()}] {post.id}: {exc}", file=sys.stderr)
+            failed += 1
+        else:
+            finish(db, post, "sent", remote_id=remote_id)
+            print(f"[SENT] {post.id}: {remote_id}")
+            sent += 1
+    if db is None:
+        print(f"Dry run: {len(due)} due, {len(posts)-len(due)} future. No network or state changes.")
+    else:
+        print(f"Live run: {sent} sent, {skipped} skipped, {failed} unresolved.")
+    return 1 if failed else 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, help=f"schedule file (default: {CONFIG_FILE})")
+    parser.add_argument("--state", type=Path, help="SQLite delivery ledger (default: beside config)")
+    parser.add_argument("--live", action="store_true", help="actually publish due posts; default previews")
+    parser.add_argument("--retry", metavar="POST_ID", help="retry only this due ID after verifying it was not posted")
+    parser.add_argument("--status", action="store_true", help="inspect delivery ledger; never publishes")
+    args = parser.parse_args(argv)
+    config = args.config or Path(CONFIG_FILE)
+    state = args.state or config.with_name("scheduler_state.sqlite3")
+    if args.status and (args.live or args.retry):
+        parser.error("--status cannot be combined with --live or --retry")
+    if args.retry and not args.live:
+        parser.error("--retry requires --live")
+    if args.live and args.config is None:
+        parser.error("--live requires an explicit --config")
+    db = None
+    try:
+        if args.status:
+            if not state.exists():
+                print("No delivery ledger yet.")
+                return 0
+            db = open_state(state)
+            for row in db.execute("SELECT id, status, remote_id, detail, updated_at FROM deliveries ORDER BY id"):
+                print(" | ".join(str(value or "") for value in row))
+            return 0
+        posts, demo_only = load_schedule(config)
+        if args.live:
+            if demo_only:
+                raise ValueError("demo-only configuration cannot publish; create your own configuration")
+            env_file = config.with_name(".env")
+            if env_file.exists():
+                from dotenv import load_dotenv
+                load_dotenv(env_file, override=False)
+            db = open_state(state)
+        return run_scheduler(posts, datetime.now(UTC), db=db, retry_id=args.retry)
+    except (OSError, ValueError, TypeError, ZoneInfoNotFoundError, sqlite3.Error, ImportError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        if db is not None:
+            db.close()
+
 
 if __name__ == "__main__":
-    run_scheduler()
+    sys.exit(main())

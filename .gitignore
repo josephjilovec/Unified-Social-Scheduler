@@ -1,20 +1,18 @@
-Ignore virtual environment directories
-
+# Python and local environments
 .venv/
 venv/
-
-Ignore Python bytecode files
-
-pycache/
-*.pyc
-
-Ignore environment variable files (CRITICAL SECURITY STEP)
-
+__pycache__/
+*.py[cod]
+.pytest_cache/
+# Credentials and private schedules
 .env
+.env.*
+!.env.example
 *.key
 *.token
-
-Ignore data/output files
-
+schedule.local.json
+# Runtime state
+*.sqlite3
+*.sqlite3-*
 *.log
 report_output.txt
