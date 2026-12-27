@@ -1,7 +1,2 @@
-No external dependencies needed for the core test script,
-
-A production script would need:
-
-requests
-
-python-dotenv
+The maintained dependency list is requirements.txt.
+Install it with: python -m pip install -r requirements.txt
