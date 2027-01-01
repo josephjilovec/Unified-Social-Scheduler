@@ -111,3 +111,6 @@ The suite exercises timestamp parsing, scheduling, duplicate prevention, retry h
 ## License
 
 MIT.
+
+### Overdue delivery window
+Use `--max-lateness-minutes 60` in your unattended preview or live command to skip items scheduled more than one hour ago. The option is intentionally opt-in to preserve existing behavior; without it, all due posts are eligible. A skipped item is not recorded as delivered. After inspecting the target account and schedule, a single due ID can be explicitly selected with `--retry ID`. Date-only values are rejected. Unexpected publisher failures are recorded as uncertain without exposing provider exception details. See [engineering audit](docs/ENGINEERING_AUDIT_2026-12-31.md).

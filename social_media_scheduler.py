@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -37,6 +37,8 @@ class Post:
 def parse_time(value, zone):
     if not isinstance(value, str):
         raise ValueError("time must be an ISO 8601 string")
+    if "T" not in value and " " not in value:
+        raise ValueError("time must include a date and a time of day")
     dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if dt.tzinfo is None:
         # Reject nonexistent or ambiguous wall times rather than guessing at DST.
@@ -210,10 +212,20 @@ def finish(db, post, status, remote_id=None, detail=None):
                (status, remote_id, detail, datetime.now(UTC).isoformat(), post.id))
 
 
-def run_scheduler(posts, now, db=None, publisher=publish, retry_id=None):
+def run_scheduler(posts, now, db=None, publisher=publish, retry_id=None,
+                  max_lateness_minutes=None):
     due = [p for p in posts if p.time <= now and (retry_id is None or p.id == retry_id)]
     if retry_id and not due:
         raise ValueError("retry ID must identify a due post")
+    if max_lateness_minutes is not None and max_lateness_minutes < 0:
+        raise ValueError("maximum lateness must be nonnegative")
+    stale = []
+    if max_lateness_minutes is not None and retry_id is None:
+        cutoff = now - timedelta(minutes=max_lateness_minutes)
+        stale = [post for post in due if post.time < cutoff]
+        due = [post for post in due if post.time >= cutoff]
+        for post in stale:
+            print(f"[SKIP: overdue] {post.id}; use explicit --retry after review")
     failed = 0
     skipped = 0
     sent = 0
@@ -235,14 +247,20 @@ def run_scheduler(posts, now, db=None, publisher=publish, retry_id=None):
             finish(db, post, status, detail=str(exc))
             print(f"[{status.upper()}] {post.id}: {exc}", file=sys.stderr)
             failed += 1
+        except Exception:
+            # A provider or unexpected implementation failure may occur after sending.
+            # Record uncertain rather than replaying automatically or logging raw errors.
+            finish(db, post, "uncertain", detail="Unexpected publisher failure; verify remote account")
+            print(f"[UNCERTAIN] {post.id}: verify remote account", file=sys.stderr)
+            failed += 1
         else:
             finish(db, post, "sent", remote_id=remote_id)
             print(f"[SENT] {post.id}: {remote_id}")
             sent += 1
     if db is None:
-        print(f"Dry run: {len(due)} due, {len(posts)-len(due)} future. No network or state changes.")
+        print(f"Dry run: {len(due)} due, {sum(p.time > now for p in posts)} future, {len(stale)} overdue skipped. No network or state changes.")
     else:
-        print(f"Live run: {sent} sent, {skipped} skipped, {failed} unresolved.")
+        print(f"Live run: {sent} sent, {skipped} skipped, {failed} unresolved, {len(stale)} overdue skipped.")
     return 1 if failed else 0
 
 
@@ -252,6 +270,8 @@ def main(argv=None):
     parser.add_argument("--state", type=Path, help="SQLite delivery ledger (default: beside config)")
     parser.add_argument("--live", action="store_true", help="actually publish due posts; default previews")
     parser.add_argument("--retry", metavar="POST_ID", help="retry only this due ID after verifying it was not posted")
+    parser.add_argument("--max-lateness-minutes", type=int, metavar="MINUTES",
+                        help="skip posts older than this window; absent means all due")
     parser.add_argument("--status", action="store_true", help="inspect delivery ledger; never publishes")
     args = parser.parse_args(argv)
     config = args.config or Path(CONFIG_FILE)
@@ -281,7 +301,8 @@ def main(argv=None):
                 from dotenv import load_dotenv
                 load_dotenv(env_file, override=False)
             db = open_state(state)
-        return run_scheduler(posts, datetime.now(UTC), db=db, retry_id=args.retry)
+        return run_scheduler(posts, datetime.now(UTC), db=db, retry_id=args.retry,
+                             max_lateness_minutes=args.max_lateness_minutes)
     except (OSError, ValueError, TypeError, ZoneInfoNotFoundError, sqlite3.Error, ImportError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
