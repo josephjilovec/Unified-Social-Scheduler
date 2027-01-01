@@ -81,16 +81,16 @@ Each invocation checks once and exits. For unattended operation, use your operat
 */5 * * * * /absolute/path/Unified-Social-Scheduler/.venv/bin/python /absolute/path/Unified-Social-Scheduler/social_media_scheduler.py --config /absolute/path/Unified-Social-Scheduler/schedule.local.json --live
 ```
 
-The machine must be running and connected. Overdue posts are attempted as catch-up posts, so inspect the preview before enabling a previously dormant schedule.
+The machine must be running and connected. For legacy schedules, overdue posts are attempted as catch-up posts unless a maximum lateness is configured. Use a finite window and inspect the preview before enabling an existing schedule.
 
 ## 5. Delivery state and troubleshooting
 
-The SQLite ledger (`scheduler_state.sqlite3` beside the schedule, or override with `--state PATH`) stores post IDs and fingerprints, status, remote IDs and safe error summaries. Keep a single persistent ledger for each account/schedule set; deleting or changing it can cause duplicate posts. Concurrent invocations using the same ledger atomically claim records.
+The SQLite ledger (`scheduler_state.sqlite3` beside the schedule, or override with `--state PATH`) stores post IDs and fingerprints, a normalized platform/text hash, status, remote IDs and safe error summaries. Keep a single persistent ledger for each account/schedule set; deleting or changing it can cause duplicate posts. Concurrent invocations using the same ledger atomically claim records.
 
 - **sent:** API confirmed a post ID; never automatically sent again.
 - **failed:** API rejected the request or credentials are missing. Correct the issue.
 - **uncertain:** A timeout, ambiguous HTTP error or invalid API response may mean the platform published the post. Inspect the account first.
-- **sending:** Another process is publishing, or a process stopped before recording the result. Do not retry while that process may still be active. If permanently interrupted, check the account; only after confirming no publication, schedule the content under a new ID.
+- **sending:** Another process is publishing, or a process stopped before recording the result. Do not retry while that process may still be active. If permanently interrupted, check the account; Do not bypass the sending record with a new ID; this scheduler does not automatically reconcile interrupted attempts.
 
 After confirming a failed or uncertain post was not published, retry that ID explicitly:
 
@@ -98,7 +98,7 @@ After confirming a failed or uncertain post was not published, retry that ID exp
 python social_media_scheduler.py --config schedule.local.json --live --retry launch-001
 ```
 
-No failures are silently retried. A network failure after remote publication cannot be made perfectly atomic with a local database; this design prioritizes avoiding duplicate posts over automatic delivery. Exit codes: 0 = successful/preview, 1 = unresolved delivery, 2 = invalid configuration or local error.
+No failures are silently retried. An equivalent text under a different ID on the same platform is also blocked (including uncertain or sending attempts); resolve the original record rather than inventing a new ID. Intentional repeated copy requires a separate deliberate editorial decision, not a new ID. A ledger migration preserves old records and backfills text hashes when the original ID and fingerprint are available in a loaded schedule. It cannot reconstruct old content absent from that schedule; retain the old schedule and ledger. Do not share one ledger across unrelated accounts. A network failure after remote publication cannot be made perfectly atomic with a local database; this design prioritizes avoiding duplicate posts over automatic delivery. Exit codes: 0 = successful/preview, 1 = unresolved delivery, 2 = invalid configuration or local error.
 
 If HTTP 401/403 appears, verify account permissions, token expiry and API access. For 429, wait according to the platform's limits before retrying. Run the offline suite after any update:
 
@@ -113,4 +113,19 @@ The suite exercises timestamp parsing, scheduling, duplicate prevention, retry h
 MIT.
 
 ### Overdue delivery window
-Use `--max-lateness-minutes 60` in your unattended preview or live command to skip items scheduled more than one hour ago. The option is intentionally opt-in to preserve existing behavior; without it, all due posts are eligible. A skipped item is not recorded as delivered. After inspecting the target account and schedule, a single due ID can be explicitly selected with `--retry ID`. Date-only values are rejected. Unexpected publisher failures are recorded as uncertain without exposing provider exception details. See [engineering audit](docs/ENGINEERING_AUDIT_2026-12-31.md).
+Use `--max-lateness-minutes 60` in your unattended preview or live command to skip items scheduled more than one hour ago. The option overrides the optional `settings.max_lateness_minutes` in a schedule. For older configurations with neither value, all due posts are eligible. A skipped item is not recorded as delivered. After inspecting the target account and schedule, a single due ID can be explicitly selected with `--retry ID`. Date-only values are rejected. Unexpected publisher failures are recorded as uncertain without exposing provider exception details. See [engineering audit](docs/ENGINEERING_AUDIT_2026-12-31.md).
+
+
+## 6. Brand queue: one-week offline review
+
+The brand queue validator accepts seven local calendar days and exactly one distinct text post per declared platform per day. It validates source/review metadata, conservative character limits, unique namespaced IDs, timezones, and case/whitespace/Unicode-normalized copy. It rejects unreviewed drafts, non-text assets and verbatim cross-platform repeats. It does not judge semantic similarity or validate actual API/account permissions.
+
+```sh
+python brand_queue.py examples/dj_hot_wax_week.json
+python brand_queue.py examples/dj_hot_wax_week.json --export dj_hot_wax.preview.json
+python social_media_scheduler.py --config dj_hot_wax.preview.json
+```
+
+The first two commands replay each scheduled time twice against the actual scheduler with a fake publisher and an in-memory ledger. They also test a stale item, an ambiguous provider result, an automatic rerun, and equivalent content with a new ID. The example has seven days of sample DJ HOT WAX copy for X and Bluesky (14 simulated text deliveries), all marked demo; it is not a list of verified live accounts. The exported config is permanently marked demo-only and a live invocation refuses it. Export never overwrites an existing file. Neither replay requires credentials, accesses network services, or publishes anything.
+
+For AI Media Shorts, use only reviewed text metadata; copy it into the queue manually using the [handoff guide](docs/BRAND_QUEUE_HANDOFF.md). Instagram/Facebook and photo/video uploads remain separate and unsupported by this text scheduler; do not substitute another platform or silently fall back to text. Keep existing bots disabled for any account being migrated, compare their recent local delivery history, and explicitly review the resulting schedule before creating a separately approved non-demo configuration.

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import unicodedata
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
@@ -34,6 +35,18 @@ class Post:
             ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def normalized_text(content):
+    """Ignore case, Unicode presentation variants, and whitespace differences."""
+    return " ".join(unicodedata.normalize("NFKC", content).casefold().split())
+
+
+def content_key(post):
+    """Account-scope comes from using one persistent ledger per account set."""
+    return hashlib.sha256(json.dumps(
+        [post.platform, normalized_text(post.content)],
+        ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
 def parse_time(value, zone):
     if not isinstance(value, str):
         raise ValueError("time must be an ISO 8601 string")
@@ -53,7 +66,7 @@ def parse_time(value, zone):
     return dt.astimezone(UTC)
 
 
-def load_schedule(path=CONFIG_FILE):
+def load_schedule(path=CONFIG_FILE, *, include_settings=False):
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("scheduled_posts"), list):
         raise ValueError("configuration must contain a scheduled_posts array")
@@ -67,6 +80,9 @@ def load_schedule(path=CONFIG_FILE):
     demo_only = settings.get("demo_only", False)
     if not isinstance(demo_only, bool):
         raise ValueError("settings.demo_only must be true or false")
+    lateness = settings.get("max_lateness_minutes")
+    if lateness is not None and (type(lateness) is not int or lateness < 0):
+        raise ValueError("settings.max_lateness_minutes must be a nonnegative integer")
     posts = []
     seen = set()
     for index, item in enumerate(data["scheduled_posts"], 1):
@@ -88,7 +104,8 @@ def load_schedule(path=CONFIG_FILE):
             seen.add(post_id)
         except (KeyError, ValueError, TypeError) as exc:
             raise ValueError(f"post #{index}: {exc}") from None
-    return sorted(posts, key=lambda p: (p.time, p.id)), demo_only
+    result = (sorted(posts, key=lambda p: (p.time, p.id)), demo_only)
+    return (*result, settings) if include_settings else result
 
 
 class PublishError(Exception):
@@ -178,10 +195,35 @@ def publish(post, request=api_post):
 
 def open_state(path):
     db = sqlite3.connect(path, timeout=30, isolation_level=None)
-    db.execute("""CREATE TABLE IF NOT EXISTS deliveries (
-        id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status TEXT NOT NULL,
-        remote_id TEXT, detail TEXT, updated_at TEXT NOT NULL)""")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.execute("""CREATE TABLE IF NOT EXISTS deliveries (
+            id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status TEXT NOT NULL,
+            remote_id TEXT, detail TEXT, updated_at TEXT NOT NULL, content_key TEXT)""")
+        # Existing ledgers can be upgraded without discarding sent/uncertain records.
+        columns = {row[1] for row in db.execute("PRAGMA table_info(deliveries)")}
+        if "content_key" not in columns:
+            db.execute("ALTER TABLE deliveries ADD COLUMN content_key TEXT")
+        db.execute("CREATE INDEX IF NOT EXISTS delivery_content ON deliveries(content_key)")
+        db.commit()
+    except BaseException:
+        db.rollback()
+        db.close()
+        raise
     return db
+
+
+def bind_known_content(db, posts):
+    """Backfill legacy hashes only where a supplied ID and fingerprint match."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.executemany("""UPDATE deliveries SET content_key=? WHERE id=? AND
+                          fingerprint=? AND content_key IS NULL""",
+                       ((content_key(p), p.id, p.fingerprint) for p in posts))
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
 
 
 def claim(db, post, retry=False):
@@ -192,13 +234,30 @@ def claim(db, post, retry=False):
                               (post.id,)).fetchone()
         if existing and existing[0] != post.fingerprint:
             raise ValueError(f"{post.id}: ID already used for different content/time/platform")
+        key = content_key(post)
+        if existing:
+            # Preserve historical rows; this also supports older call sites
+            # that use claim directly rather than run_scheduler.
+            db.execute("UPDATE deliveries SET content_key=? WHERE id=? AND content_key IS NULL",
+                       (key, post.id))
         if existing and (not retry or existing[1] not in ("failed", "uncertain")):
             result = existing[1]
         else:
-            db.execute("""INSERT OR REPLACE INTO deliveries
-                VALUES (?, ?, 'sending', NULL, NULL, ?)""",
-                (post.id, post.fingerprint, datetime.now(UTC).isoformat()))
-            result = None
+            # A new ID cannot bypass a prior delivery/ambiguous attempt with
+            # equivalent text on the same platform. Manual retry uses the original ID.
+            duplicate = db.execute("""SELECT status FROM deliveries
+                WHERE content_key=? AND id<>? ORDER BY
+                CASE status WHEN 'sent' THEN 0 WHEN 'uncertain' THEN 1
+                            WHEN 'sending' THEN 2 ELSE 3 END, id LIMIT 1""",
+                (key, post.id)).fetchone()
+            if duplicate:
+                result = "duplicate-" + duplicate[0]
+            else:
+                db.execute("""INSERT OR REPLACE INTO deliveries
+                    (id, fingerprint, status, remote_id, detail, updated_at, content_key)
+                    VALUES (?, ?, 'sending', NULL, NULL, ?, ?)""",
+                    (post.id, post.fingerprint, datetime.now(UTC).isoformat(), key))
+                result = None
         db.commit()
         return result
     except BaseException:
@@ -226,6 +285,8 @@ def run_scheduler(posts, now, db=None, publisher=publish, retry_id=None,
         due = [post for post in due if post.time >= cutoff]
         for post in stale:
             print(f"[SKIP: overdue] {post.id}; use explicit --retry after review")
+    if db is not None:
+        bind_known_content(db, posts)
     failed = 0
     skipped = 0
     sent = 0
@@ -237,7 +298,7 @@ def run_scheduler(posts, now, db=None, publisher=publish, retry_id=None,
         if state:
             print(f"[SKIP: {state}] {post.id}")
             skipped += 1
-            if state != "sent":
+            if state not in ("sent", "duplicate-sent"):
                 failed += 1
             continue
         try:
@@ -292,7 +353,7 @@ def main(argv=None):
             for row in db.execute("SELECT id, status, remote_id, detail, updated_at FROM deliveries ORDER BY id"):
                 print(" | ".join(str(value or "") for value in row))
             return 0
-        posts, demo_only = load_schedule(config)
+        posts, demo_only, settings = load_schedule(config, include_settings=True)
         if args.live:
             if demo_only:
                 raise ValueError("demo-only configuration cannot publish; create your own configuration")
@@ -302,7 +363,8 @@ def main(argv=None):
                 load_dotenv(env_file, override=False)
             db = open_state(state)
         return run_scheduler(posts, datetime.now(UTC), db=db, retry_id=args.retry,
-                             max_lateness_minutes=args.max_lateness_minutes)
+                             max_lateness_minutes=(args.max_lateness_minutes if args.max_lateness_minutes is not None
+                                                   else settings.get("max_lateness_minutes")))
     except (OSError, ValueError, TypeError, ZoneInfoNotFoundError, sqlite3.Error, ImportError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2

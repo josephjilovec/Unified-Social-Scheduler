@@ -1,0 +1,141 @@
+{
+  "brand": {
+    "id": "dj-hot-wax",
+    "name": "DJ HOT WAX"
+  },
+  "timezone": "America/Phoenix",
+  "week_start": "2027-01-01",
+  "platforms": [
+    "twitter",
+    "bluesky"
+  ],
+  "max_lateness_minutes": 60,
+  "posts": [
+    {
+      "id": "day-1",
+      "platform": "twitter",
+      "time": "2027-01-01 09:00",
+      "content": "DJ HOT WAX listening prompt: which record would start your Friday set—something bright, deep, or unexpected?",
+      "source_ref": "DJ HOT WAX brand style brief; synthetic listening prompt",
+      "review_status": "demo",
+      "asset_kind": "text"
+    },
+    {
+      "id": "day-1",
+      "platform": "bluesky",
+      "time": "2027-01-01 17:00",
+      "content": "Listening journal prompt: describe a song by its mood before you name the genre.",
+      "source_ref": "DJ HOT WAX brand style brief; synthetic listening prompt",
+      "review_status": "demo",
+      "asset_kind": "text"
+    },
+    {
+      "id": "day-2",
+      "platform": "twitter",
+      "time": "2027-01-02 09:00",
+      "content": "Weekend idea: pair a playful pop groove with a percussion-led rhythm and let the transition surprise you.",
+      "source_ref": "DJ HOT WAX brand style brief; synthetic listening prompt",
+      "review_status": "demo",
+      "asset_kind": "text"
+    },
+    {
+      "id": "day-2",
+      "platform": "bluesky",
+      "time": "2027-01-02 17:00",
+      "content": "From a Cuban-jazz-influenced rhythm to a pop pulse, which musical textures do you enjoy putting side by side?",
+      "source_ref": "DJ HOT WAX brand style brief; synthetic listening prompt",
+      "review_status": "demo",
+      "asset_kind": "text"
+    },
+    {
+      "id": "day-3",
+      "platform": "twitter",
+      "time": "2027-01-03 09:00",
+      "content": "Sunday reset: what makes a great opening track for a relaxed listening session?",
+      "source_ref": "DJ HOT WAX brand style brief; synthetic listening prompt",
+      "review_status": "demo",
+      "asset_kind": "text"
+    },
+    {
+      "id": "day-3",
+      "platform": "bluesky",
+      "time": "2027-01-03 17:00",
+      "content": "Slow listening Sunday: revisit one favorite record and notice an element you usually overlook.",
+      "source_ref": "DJ HOT WAX brand style brief; synthetic listening prompt",
+      "review_status": "demo",
+      "asset_kind": "text"
+    },
+    {
+      "id": "day-4",
+      "platform": "twitter",
+      "time": "2027-01-04 09:00",
+      "content": "Monday music question: which instrument do you follow first—the bass, drums, keys, or vocals?",
+      "source_ref": "DJ HOT WAX brand style brief; synthetic listening prompt",
+      "review_status": "demo",
+      "asset_kind": "text"
+    },
+    {
+      "id": "day-4",
+      "platform": "bluesky",
+      "time": "2027-01-04 17:00",
+      "content": "Question for curious listeners: what makes French jazz feel inviting to you—instrumentation, pacing, or atmosphere?",
+      "source_ref": "DJ HOT WAX brand style brief; synthetic listening prompt",
+      "review_status": "demo",
+      "asset_kind": "text"
+    },
+    {
+      "id": "day-5",
+      "platform": "twitter",
+      "time": "2027-01-05 09:00",
+      "content": "DJ HOT WAX crate-digging prompt: pick one genre you would happily explore beyond your usual rotation.",
+      "source_ref": "DJ HOT WAX brand style brief; synthetic listening prompt",
+      "review_status": "demo",
+      "asset_kind": "text"
+    },
+    {
+      "id": "day-5",
+      "platform": "bluesky",
+      "time": "2027-01-05 17:00",
+      "content": "DJ HOT WAX community prompt: where did you first discover a sound outside the music you grew up with?",
+      "source_ref": "DJ HOT WAX brand style brief; synthetic listening prompt",
+      "review_status": "demo",
+      "asset_kind": "text"
+    },
+    {
+      "id": "day-6",
+      "platform": "twitter",
+      "time": "2027-01-06 09:00",
+      "content": "A midweek mixing thought: sometimes the most interesting transition is the one that leaves a little space.",
+      "source_ref": "DJ HOT WAX brand style brief; synthetic listening prompt",
+      "review_status": "demo",
+      "asset_kind": "text"
+    },
+    {
+      "id": "day-6",
+      "platform": "bluesky",
+      "time": "2027-01-06 17:00",
+      "content": "For the middle of the week, imagine a set that opens gently and builds with each change of rhythm.",
+      "source_ref": "DJ HOT WAX brand style brief; synthetic listening prompt",
+      "review_status": "demo",
+      "asset_kind": "text"
+    },
+    {
+      "id": "day-7",
+      "platform": "twitter",
+      "time": "2027-01-07 09:00",
+      "content": "Thursday conversation starter: what turns a good playlist into a memorable listening experience?",
+      "source_ref": "DJ HOT WAX brand style brief; synthetic listening prompt",
+      "review_status": "demo",
+      "asset_kind": "text"
+    },
+    {
+      "id": "day-7",
+      "platform": "bluesky",
+      "time": "2027-01-07 17:00",
+      "content": "Listening note: a Greek-inspired melody and a contemporary beat may tell very different stories. Which textures catch your ear?",
+      "source_ref": "DJ HOT WAX brand style brief; synthetic listening prompt",
+      "review_status": "demo",
+      "asset_kind": "text"
+    }
+  ]
+}
