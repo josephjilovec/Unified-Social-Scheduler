@@ -1,5 +1,5 @@
 import contextlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
@@ -41,6 +41,30 @@ class SchedulerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 s.parse_time(dt, ZoneInfo("America/New_York"))
 
+    def test_date_only_rejected(self):
+        with self.assertRaises(ValueError):
+            s.parse_time("2026-01-01", ZoneInfo("UTC"))
+
+    def test_overdue_window_and_manual_retry(self):
+        old = s.Post("old", "mastodon", NOW - timedelta(minutes=61), "old")
+        publisher = Mock(return_value="remote")
+        self.assertEqual(self.execute([old, POST], db=self.db, publisher=publisher,
+                                      max_lateness_minutes=60), 1)
+        publisher.assert_called_once_with(POST)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM deliveries WHERE id='old'").fetchone()[0], 0)
+        self.assertEqual(self.execute([old], db=self.db, publisher=publisher,
+                                      max_lateness_minutes=60, retry_id="old"), 0)
+        self.assertEqual(publisher.call_count, 2)
+
+    def test_unexpected_provider_error_is_uncertain(self):
+        publisher = Mock(side_effect=RuntimeError("private detail"))
+        self.assertEqual(self.execute([POST], db=self.db, publisher=publisher), 1)
+        self.assertEqual(self.execute([POST], db=self.db, publisher=publisher), 1)
+        publisher.assert_called_once()
+        status, detail = self.db.execute("SELECT status, detail FROM deliveries").fetchone()
+        self.assertEqual(status, "uncertain")
+        self.assertNotIn("private detail", detail)
+
     def test_validation_and_alias(self):
         item = {"id": "p1", "platform": "x", "time": "2026-01-01T00:00:00Z", "content": "hi"}
         posts, demo = s.load_schedule(self.config([item]))
@@ -76,6 +100,10 @@ class SchedulerTests(unittest.TestCase):
         publisher.assert_called_once()
         publisher.side_effect = None
         publisher.return_value = "remote"
+        self.assertEqual(self.execute([POST], db=self.db, publisher=publisher, retry_id=POST.id), 1)
+        publisher.assert_called_once()
+        observed = self.db.execute("SELECT updated_at FROM deliveries WHERE id=?", (POST.id,)).fetchone()[0]
+        s.safety.reconcile(self.db,POST.id,observed,"absent","synthetic inspected account")
         self.assertEqual(self.execute([POST], db=self.db, publisher=publisher, retry_id=POST.id), 0)
         self.assertEqual(publisher.call_count, 2)
         with self.assertRaises(ValueError):
