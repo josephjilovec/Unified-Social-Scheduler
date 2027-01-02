@@ -34,7 +34,7 @@ Copy `.env.example` to `.env` in the same directory as your schedule. Fill only 
 
 | Platform | Environment variables | How to obtain access |
 | --- | --- | --- |
-| Mastodon | `MASTODON_BASE_URL`, `MASTODON_ACCESS_TOKEN` | Use your own server's HTTPS origin (e.g. https://mastodon.social). In your account preferences, open Development, create an application and grant `write:statuses`; copy its user access token. [API documentation](https://docs.joinmastodon.org/methods/statuses/) |
+| Mastodon | `MASTODON_BASE_URL`, `MASTODON_ACCESS_TOKEN` | Use your own server's HTTPS origin (e.g. https://mastodon.social). In your account preferences, open Development, create an application and grant `write:statuses` and `read:accounts`; copy its user access token. [API documentation](https://docs.joinmastodon.org/methods/statuses/) |
 | Bluesky | `BLUESKY_HANDLE`, `BLUESKY_APP_PASSWORD`, optional `BLUESKY_PDS_URL` | Enter your full handle (e.g. name.bsky.social), create an [app password](https://bsky.app/settings/app-passwords), and paste it into the local file. The default PDS is https://bsky.social; self-hosted accounts must supply their own HTTPS PDS origin. [API documentation](https://docs.bsky.app/docs/api/com-atproto-repo-create-record) |
 | X | `X_USER_ACCESS_TOKEN` | Create a developer app with write access and use the [OAuth 2.0 authorization-code flow with PKCE](https://docs.x.com/fundamentals/authentication/oauth-2-0/user-access-token) to obtain a **user-context** access token with tweet.read, tweet.write and users.read scopes. An app-only bearer token, consumer API key, or OAuth 1.0a token alone does not work. [Create Post API](https://docs.x.com/x-api/posts/create-or-edit-post). Token acquisition and refresh are external to this scheduler; renew expired tokens before running. |
 
@@ -46,7 +46,7 @@ Copy `scheduler_config.json` to `schedule.local.json`, remove all demo records, 
 
 ```json
 {
-  "settings": {"timezone": "America/Phoenix", "demo_only": false},
+  "settings": {"timezone": "America/Phoenix", "demo_only": false, "accounts": {"mastodon": "https://example.test#example-account-id"}, "max_lateness_minutes": 60},
   "scheduled_posts": [
     {
       "id": "launch-001",
@@ -68,7 +68,7 @@ Only posts due at the moment of execution appear in the preview. Future posts ar
 
 ## 4. Publish and automate
 
-After reviewing the preview, enable publishing explicitly:
+Before any live run, complete the [account binding, historical cutover and operator recovery checklist](docs/DELIVERY_RECOVERY.md). Live mode now fails closed for an unbound ledger, mismatched account attestation or unexpected provider account identity. The examples are placeholders, not live account IDs. Only after verified binding and separately authorized publishing:
 
 ```sh
 python social_media_scheduler.py --config schedule.local.json --live
@@ -90,9 +90,9 @@ The SQLite ledger (`scheduler_state.sqlite3` beside the schedule, or override wi
 - **sent:** API confirmed a post ID; never automatically sent again.
 - **failed:** API rejected the request or credentials are missing. Correct the issue.
 - **uncertain:** A timeout, ambiguous HTTP error or invalid API response may mean the platform published the post. Inspect the account first.
-- **sending:** Another process is publishing, or a process stopped before recording the result. Do not retry while that process may still be active. If permanently interrupted, check the account; Do not bypass the sending record with a new ID; this scheduler does not automatically reconcile interrupted attempts.
+- **sending:** Another process is publishing, or a process stopped before recording the result. Do not retry while that process may still be active. If permanently interrupted, verify inactivity and the remote account, then use the explicit reconciliation command below. Never bypass the original record with a new ID or retry by age.
 
-After confirming a failed or uncertain post was not published, retry that ID explicitly:
+After confirming a failed post was not published and fixing its cause, retry that original ID explicitly. An uncertain or interrupted sending record first requires operator-verified reconciliation; see [recovery instructions](docs/DELIVERY_RECOVERY.md).
 
 ```sh
 python social_media_scheduler.py --config schedule.local.json --live --retry launch-001
@@ -100,7 +100,7 @@ python social_media_scheduler.py --config schedule.local.json --live --retry lau
 
 No failures are silently retried. An equivalent text under a different ID on the same platform is also blocked (including uncertain or sending attempts); resolve the original record rather than inventing a new ID. Intentional repeated copy requires a separate deliberate editorial decision, not a new ID. A ledger migration preserves old records and backfills text hashes when the original ID and fingerprint are available in a loaded schedule. It cannot reconstruct old content absent from that schedule; retain the old schedule and ledger. Do not share one ledger across unrelated accounts. A network failure after remote publication cannot be made perfectly atomic with a local database; this design prioritizes avoiding duplicate posts over automatic delivery. Exit codes: 0 = successful/preview, 1 = unresolved delivery, 2 = invalid configuration or local error.
 
-If HTTP 401/403 appears, verify account permissions, token expiry and API access. For 429, wait according to the platform's limits before retrying. Run the offline suite after any update:
+HTTP 401/403 pauses the bound provider until explicit remediation; 429 persists a bounded Retry-After wait (or a conservative fallback; extreme waits require operator review). Other platforms remain independent. --status reads without migration and exits nonzero on unresolved or paused delivery. Configure your OS scheduler to capture the exit status/log and notify you; this repository does not send notifications. Run the offline suite after any update:
 
 ```sh
 python -m unittest discover -s tests -v

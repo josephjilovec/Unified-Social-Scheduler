@@ -100,6 +100,10 @@ class SchedulerTests(unittest.TestCase):
         publisher.assert_called_once()
         publisher.side_effect = None
         publisher.return_value = "remote"
+        self.assertEqual(self.execute([POST], db=self.db, publisher=publisher, retry_id=POST.id), 1)
+        publisher.assert_called_once()
+        observed = self.db.execute("SELECT updated_at FROM deliveries WHERE id=?", (POST.id,)).fetchone()[0]
+        s.safety.reconcile(self.db,POST.id,observed,"absent","synthetic inspected account")
         self.assertEqual(self.execute([POST], db=self.db, publisher=publisher, retry_id=POST.id), 0)
         self.assertEqual(publisher.call_count, 2)
         with self.assertRaises(ValueError):

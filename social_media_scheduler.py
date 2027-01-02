@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import delivery_safety as safety
+
 PLATFORMS = {"mastodon", "bluesky", "twitter"}
 UTC = timezone.utc
 CONFIG_FILE = "scheduler_config.json"
@@ -111,9 +113,11 @@ def load_schedule(path=CONFIG_FILE, *, include_settings=False):
 class PublishError(Exception):
     """Only safe-to-log error messages; uncertain delivery is never auto-retried."""
 
-    def __init__(self, message, uncertain=False):
+    def __init__(self, message, uncertain=False, status_code=None, retry_after=None):
         super().__init__(message)
         self.uncertain = uncertain
+        self.status_code = status_code
+        self.retry_after = retry_after
 
 
 def credential(name):
@@ -136,21 +140,22 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def api_post(url, payload, token=None, headers=None):
+def _api_request(url, payload, token=None, headers=None, method="POST"):
     request_headers = {"Content-Type": "application/json", "Accept": "application/json",
                        "User-Agent": "Unified-Social-Scheduler/1.1"}
     if token:
         request_headers["Authorization"] = "Bearer " + token
     request_headers.update(headers or {})
-    request = Request(url, data=json.dumps(payload).encode("utf-8"),
-                      headers=request_headers, method="POST")
+    request = Request(url, data=json.dumps(payload).encode("utf-8") if method == "POST" else None,
+                      headers=request_headers, method=method)
     try:
         with build_opener(NoRedirect()).open(request, timeout=30) as result:
             response = json.load(result)
     except HTTPError as exc:
         # Do not expose response bodies (may include user data or tokens).
         raise PublishError(f"API returned HTTP {exc.code}", uncertain=(
-            exc.code >= 500 or exc.code in (408, 409) or 300 <= exc.code < 400)) from None
+            exc.code >= 500 or exc.code in (408, 409) or 300 <= exc.code < 400),
+            status_code=exc.code, retry_after=exc.headers.get("Retry-After") if exc.headers else None) from None
     except (URLError, TimeoutError, OSError, ValueError) as exc:
         raise PublishError("API connection failed or response was unreadable",
                            uncertain=True) from None
@@ -159,35 +164,60 @@ def api_post(url, payload, token=None, headers=None):
     return response
 
 
-def publish(post, request=api_post):
+def api_post(url, payload, token=None, headers=None):
+    return _api_request(url,payload,token,headers)
+
+
+def api_get(url, token):
+    return _api_request(url,None,token,method="GET")
+
+
+def verify_account(expected, actual):
+    if not isinstance(actual,str) or not actual.strip() or actual != expected:
+        # A mismatch must pause this provider before any write.
+        raise PublishError("Provider account identity verification failed",status_code=403)
+
+
+def publish(post, request=api_post, *, expected_account=None, verify_request=api_get):
     if post.platform == "mastodon":
         origin = https_origin(credential("MASTODON_BASE_URL"))
+        token = credential("MASTODON_ACCESS_TOKEN")
+        if expected_account is not None:
+            account = verify_request(origin + "/api/v1/accounts/verify_credentials", token)
+            identity = account.get("id") if isinstance(account,dict) else None
+            verify_account(expected_account, origin + "#" + identity if isinstance(identity,str) and identity.strip() else None)
         result = request(origin + "/api/v1/statuses", {"status": post.content},
-                         token=credential("MASTODON_ACCESS_TOKEN"),
+                         token=token,
                          headers={"Idempotency-Key": hashlib.sha256(
                              (post.id + post.fingerprint).encode()).hexdigest()})
-        remote_id = result.get("id")
+        remote_id = result.get("id") if isinstance(result, dict) else None
     elif post.platform == "bluesky":
         origin = https_origin(os.environ.get("BLUESKY_PDS_URL", "https://bsky.social"))
         session = request(origin + "/xrpc/com.atproto.server.createSession",
                           {"identifier": credential("BLUESKY_HANDLE"),
                            "password": credential("BLUESKY_APP_PASSWORD")})
-        if not all(isinstance(session.get(k), str) and session[k] for k in ("accessJwt", "did")):
+        if not isinstance(session, dict) or not all(isinstance(session.get(k), str) and session[k].strip() for k in ("accessJwt", "did")):
             raise PublishError("Bluesky authentication response missing session details")
+        if expected_account is not None:
+            verify_account(expected_account,session["did"])
         result = request(origin + "/xrpc/com.atproto.repo.createRecord",
                          {"repo": session["did"], "collection": "app.bsky.feed.post",
                           "record": {"$type": "app.bsky.feed.post", "text": post.content,
                                      "createdAt": datetime.now(UTC).isoformat().replace("+00:00", "Z")}},
                          token=session["accessJwt"])
-        remote_id = result.get("uri")
+        remote_id = result.get("uri") if isinstance(result, dict) else None
     elif post.platform == "twitter":
-        result = request("https://api.x.com/2/tweets", {"text": post.content},
-                         token=credential("X_USER_ACCESS_TOKEN"))
-        data = result.get("data")
+        token = credential("X_USER_ACCESS_TOKEN")
+        if expected_account is not None:
+            account = verify_request("https://api.x.com/2/users/me",token)
+            data = account.get("data") if isinstance(account,dict) else None
+            verify_account(expected_account,data.get("id") if isinstance(data,dict) else None)
+        result = request("https://api.x.com/2/tweets", {"text": post.content},token=token)
+        data = result.get("data") if isinstance(result, dict) else None
         remote_id = data.get("id") if isinstance(data, dict) else None
     else:
         raise PublishError("unsupported platform")
-    if not isinstance(remote_id, str) or not remote_id:
+    if not isinstance(remote_id, str) or not remote_id.strip() or any(ord(c) < 32 for c in remote_id):
         raise PublishError("API did not return a post ID; verify account before retrying",
                            uncertain=True)
     return remote_id
@@ -205,6 +235,7 @@ def open_state(path):
         if "content_key" not in columns:
             db.execute("ALTER TABLE deliveries ADD COLUMN content_key TEXT")
         db.execute("CREATE INDEX IF NOT EXISTS delivery_content ON deliveries(content_key)")
+        safety.initialize(db)
         db.commit()
     except BaseException:
         db.rollback()
@@ -240,7 +271,7 @@ def claim(db, post, retry=False):
             # that use claim directly rather than run_scheduler.
             db.execute("UPDATE deliveries SET content_key=? WHERE id=? AND content_key IS NULL",
                        (key, post.id))
-        if existing and (not retry or existing[1] not in ("failed", "uncertain")):
+        if existing and (not retry or existing[1] != "failed"):
             result = existing[1]
         else:
             # A new ID cannot bypass a prior delivery/ambiguous attempt with
@@ -257,6 +288,9 @@ def claim(db, post, retry=False):
                     (id, fingerprint, status, remote_id, detail, updated_at, content_key)
                     VALUES (?, ?, 'sending', NULL, NULL, ?, ?)""",
                     (post.id, post.fingerprint, datetime.now(UTC).isoformat(), key))
+                db.execute("""INSERT INTO delivery_audit(post_id,fingerprint,old_status,new_status,evidence,at)
+                    VALUES(?,?,?,?,?,?)""", (post.id,post.fingerprint,existing[1] if existing else None,
+                    "sending","Durable claim before provider request",datetime.now(UTC).isoformat()))
                 result = None
         db.commit()
         return result
@@ -266,13 +300,36 @@ def claim(db, post, retry=False):
 
 
 def finish(db, post, status, remote_id=None, detail=None):
-    db.execute("""UPDATE deliveries SET status=?, remote_id=?, detail=?, updated_at=?
-                 WHERE id=?""",
-               (status, remote_id, detail, datetime.now(UTC).isoformat(), post.id))
+    own_transaction = not db.in_transaction
+    if own_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    try:
+        at = datetime.now(UTC).isoformat()
+        changed = db.execute("""UPDATE deliveries SET status=?, remote_id=?, detail=?, updated_at=?
+                      WHERE id=? AND fingerprint=? AND status='sending'""",
+                   (status, remote_id, detail, at, post.id, post.fingerprint)).rowcount
+        if changed != 1:
+            raise ValueError("delivery claim changed; refusing to overwrite state")
+        db.execute("""INSERT INTO delivery_audit(post_id,fingerprint,old_status,new_status,evidence,remote_id,at)
+                      VALUES(?,?,?,?,?,?,?)""", (post.id,post.fingerprint,"sending",status,
+                      "Publisher result",remote_id,at))
+        if own_transaction:
+            db.commit()
+    except BaseException:
+        if own_transaction:
+            db.rollback()
+        raise
 
 
 def run_scheduler(posts, now, db=None, publisher=publish, retry_id=None,
                   max_lateness_minutes=None):
+    if db is None:
+        return _run_scheduler(posts, now, db, publisher, retry_id, max_lateness_minutes)
+    with safety.worker_guard(db):
+        return _run_scheduler(posts, now, db, publisher, retry_id, max_lateness_minutes)
+
+
+def _run_scheduler(posts, now, db, publisher, retry_id, max_lateness_minutes):
     due = [p for p in posts if p.time <= now and (retry_id is None or p.id == retry_id)]
     if retry_id and not due:
         raise ValueError("retry ID must identify a due post")
@@ -294,6 +351,11 @@ def run_scheduler(posts, now, db=None, publisher=publish, retry_id=None,
         if db is None:
             print(f"[DRY RUN] {post.id} | {post.time.isoformat()} | {post.platform} | {post.content}")
             continue
+        pause = safety.pause_active(db, post.platform, now)
+        if pause:
+            print(f"[SKIP: provider-paused HTTP {pause[0]}] {post.id}", file=sys.stderr)
+            failed += 1
+            continue
         state = claim(db, post, retry=retry_id == post.id)
         if state:
             print(f"[SKIP: {state}] {post.id}")
@@ -303,9 +365,19 @@ def run_scheduler(posts, now, db=None, publisher=publish, retry_id=None,
             continue
         try:
             remote_id = publisher(post)
+            if not isinstance(remote_id, str) or not remote_id.strip() or any(ord(c) < 32 for c in remote_id):
+                raise PublishError("API did not return a valid remote ID; verify account", uncertain=True)
         except PublishError as exc:
             status = "uncertain" if exc.uncertain else "failed"
-            finish(db, post, status, detail=str(exc))
+            # Atomically persist provider circuit and delivery result.
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                finish(db, post, status, detail=str(exc))
+                safety.record_pause(db, post.platform, exc.status_code, exc.retry_after, datetime.now(UTC))
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
             print(f"[{status.upper()}] {post.id}: {exc}", file=sys.stderr)
             failed += 1
         except Exception:
@@ -321,7 +393,10 @@ def run_scheduler(posts, now, db=None, publisher=publish, retry_id=None,
     if db is None:
         print(f"Dry run: {len(due)} due, {sum(p.time > now for p in posts)} future, {len(stale)} overdue skipped. No network or state changes.")
     else:
-        print(f"Live run: {sent} sent, {skipped} skipped, {failed} unresolved, {len(stale)} overdue skipped.")
+        unresolved = db.execute("SELECT COUNT(*) FROM deliveries WHERE status!='sent'").fetchone()[0]
+        print(f"Live run: {sent} sent, {skipped} skipped, {failed} run failures, {len(stale)} overdue skipped; {unresolved} unresolved ledger rows.")
+        if unresolved or any(safety.pause_active(db, p.platform, now) for p in posts):
+            failed += 1
     return 1 if failed else 0
 
 
@@ -333,12 +408,26 @@ def main(argv=None):
     parser.add_argument("--retry", metavar="POST_ID", help="retry only this due ID after verifying it was not posted")
     parser.add_argument("--max-lateness-minutes", type=int, metavar="MINUTES",
                         help="skip posts older than this window; absent means all due")
-    parser.add_argument("--status", action="store_true", help="inspect delivery ledger; never publishes")
+    parser.add_argument("--status", action="store_true", help="inspect delivery ledger read-only; nonzero for unresolved/paused")
+    parser.add_argument("--bind-ledger", action="store_true", help="bind an inspected ledger to configured accounts; never publishes")
+    parser.add_argument("--reconcile-id", help="operator-verified interrupted/uncertain ID; never publishes")
+    parser.add_argument("--outcome", choices=("posted", "absent"))
+    parser.add_argument("--expected-updated-at")
+    parser.add_argument("--remote-id")
+    parser.add_argument("--resume-provider", choices=sorted(PLATFORMS))
+    parser.add_argument("--evidence", help="nonsecret reference to operator-verified account/history/remote evidence")
+    parser.add_argument("--confirm-inactive", action="store_true", help="operator confirms other schedulers/bots stopped")
     args = parser.parse_args(argv)
     config = args.config or Path(CONFIG_FILE)
     state = args.state or config.with_name("scheduler_state.sqlite3")
-    if args.status and (args.live or args.retry):
-        parser.error("--status cannot be combined with --live or --retry")
+    actions = sum(bool(x) for x in (args.status,args.bind_ledger,args.reconcile_id,args.resume_provider,args.live))
+    if actions > 1:
+        parser.error("choose exactly one status/bind/reconcile/resume/live action")
+    maintenance = args.bind_ledger or args.reconcile_id or args.resume_provider
+    if maintenance and (args.config is None or not args.confirm_inactive or not args.evidence):
+        parser.error("maintenance requires explicit config, --confirm-inactive and --evidence")
+    if args.reconcile_id and (not args.outcome or not args.expected_updated_at):
+        parser.error("reconcile requires outcome and exact expected updated_at")
     if args.retry and not args.live:
         parser.error("--retry requires --live")
     if args.live and args.config is None:
@@ -349,11 +438,36 @@ def main(argv=None):
             if not state.exists():
                 print("No delivery ledger yet.")
                 return 0
-            db = open_state(state)
-            for row in db.execute("SELECT id, status, remote_id, detail, updated_at FROM deliveries ORDER BY id"):
+            rows, pauses, unresolved = safety.read_status(state)
+            for row in rows:
                 print(" | ".join(str(value or "") for value in row))
-            return 0
+            for platform, code, resume in pauses:
+                print(f"Provider paused: {platform} HTTP {code}; resume {resume or 'operator review'}")
+            print(f"Health: {unresolved} unresolved ledger rows, {len(pauses)} active provider pauses")
+            return 1 if unresolved or pauses else 0
         posts, demo_only, settings = load_schedule(config, include_settings=True)
+        if maintenance:
+            if demo_only:
+                raise ValueError("demo-only configuration cannot bind/reconcile live ledger")
+            accounts = safety.validate_accounts(settings, posts)
+            if not args.bind_ledger and not state.exists():
+                raise ValueError("existing bound ledger required")
+            db = open_state(state)
+            if args.bind_ledger:
+                with safety.worker_guard(db):
+                    bind_known_content(db,posts)
+                    safety.bind(db,accounts,args.evidence)
+                print("Ledger bound to operator-attested account set; no publication")
+            else:
+                safety.require_binding(db,accounts)
+                if args.reconcile_id:
+                    safety.reconcile(db,args.reconcile_id,args.expected_updated_at,args.outcome,args.evidence,args.remote_id)
+                else:
+                    if args.resume_provider not in accounts:
+                        raise ValueError("provider not in bound account set")
+                    safety.resume_provider(db,args.resume_provider,args.evidence)
+                print("Verified operator maintenance recorded; no publication")
+            return 0
         if args.live:
             if demo_only:
                 raise ValueError("demo-only configuration cannot publish; create your own configuration")
@@ -361,8 +475,13 @@ def main(argv=None):
             if env_file.exists():
                 from dotenv import load_dotenv
                 load_dotenv(env_file, override=False)
+            accounts = safety.validate_accounts(settings, posts)
+            if not state.exists():
+                raise ValueError("existing bound ledger required; do not silently create live state")
             db = open_state(state)
-        return run_scheduler(posts, datetime.now(UTC), db=db, retry_id=args.retry,
+            safety.require_binding(db,accounts,check_env=True)
+        verified_publisher = (lambda post: publish(post, expected_account=accounts[post.platform])) if args.live else publish
+        return run_scheduler(posts, datetime.now(UTC), db=db, retry_id=args.retry, publisher=verified_publisher,
                              max_lateness_minutes=(args.max_lateness_minutes if args.max_lateness_minutes is not None
                                                    else settings.get("max_lateness_minutes")))
     except (OSError, ValueError, TypeError, ZoneInfoNotFoundError, sqlite3.Error, ImportError) as exc:
