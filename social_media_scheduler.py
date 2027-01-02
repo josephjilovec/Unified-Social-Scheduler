@@ -321,6 +321,26 @@ def finish(db, post, status, remote_id=None, detail=None):
         raise
 
 
+def missed_slots(db, posts):
+    """Count out-of-window slots without a matching successful delivery."""
+    if db is None:
+        return len(posts)
+    columns = {row[1] for row in db.execute("PRAGMA table_info(deliveries)")}
+    count = 0
+    for post in posts:
+        identity = db.execute("SELECT fingerprint,status FROM deliveries WHERE id=?",(post.id,)).fetchone()
+        if identity and identity[0] != post.fingerprint:
+            count += 1
+            continue
+        sent = identity and identity[1] == "sent"
+        if not sent and "content_key" in columns:
+            sent = db.execute("SELECT 1 FROM deliveries WHERE content_key=? AND status='sent'",
+                              (content_key(post),)).fetchone()
+        if not sent:
+            count += 1
+    return count
+
+
 def run_scheduler(posts, now, db=None, publisher=publish, retry_id=None,
                   max_lateness_minutes=None):
     if db is None:
@@ -394,8 +414,9 @@ def _run_scheduler(posts, now, db, publisher, retry_id, max_lateness_minutes):
         print(f"Dry run: {len(due)} due, {sum(p.time > now for p in posts)} future, {len(stale)} overdue skipped. No network or state changes.")
     else:
         unresolved = db.execute("SELECT COUNT(*) FROM deliveries WHERE status!='sent'").fetchone()[0]
-        print(f"Live run: {sent} sent, {skipped} skipped, {failed} run failures, {len(stale)} overdue skipped; {unresolved} unresolved ledger rows.")
-        if unresolved or any(safety.pause_active(db, p.platform, now) for p in posts):
+        missed = missed_slots(db,stale)
+        print(f"Live run: {sent} sent, {skipped} skipped, {failed} run failures, {len(stale)} overdue skipped; {unresolved} unresolved ledger rows, {missed} unsatisfied overdue slots.")
+        if unresolved or missed or any(safety.pause_active(db, p.platform, now) for p in posts):
             failed += 1
     return 1 if failed else 0
 
@@ -435,16 +456,46 @@ def main(argv=None):
     db = None
     try:
         if args.status:
+            stale = []
+            due = []
+            if args.config:
+                scheduled, _, config_settings = load_schedule(config,include_settings=True)
+                now = datetime.now(UTC)
+                due = [post for post in scheduled if post.time <= now]
+                window = args.max_lateness_minutes if args.max_lateness_minutes is not None else config_settings.get("max_lateness_minutes")
+                if window is not None:
+                    if window < 0:
+                        raise ValueError("maximum lateness must be nonnegative")
+                    cutoff = now - timedelta(minutes=window)
+                    stale = [post for post in due if post.time < cutoff]
             if not state.exists():
-                print("No delivery ledger yet.")
-                return 0
-            rows, pauses, unresolved = safety.read_status(state)
+                print("No delivery ledger yet (uninitialized/missing).")
+                if args.config:
+                    print(f"Schedule: {len(due)} due pending, {len(stale)} unsatisfied overdue slots.")
+                return 1
+            def inspect_queue(db):
+                binding_issue = None
+                if args.config and not config_settings.get("demo_only",False):
+                    try:
+                        expected = safety.validate_accounts(config_settings,scheduled)
+                        safety.require_binding(db,expected)
+                    except (ValueError,sqlite3.Error):
+                        binding_issue = "Account binding or legacy history not verified"
+                return missed_slots(db,due),missed_slots(db,stale),binding_issue
+            rows, pauses, unresolved, queue = safety.read_status(state, inspect_queue)
+            pending, missed, binding_issue = queue
             for row in rows:
                 print(" | ".join(str(value or "") for value in row))
             for platform, code, resume in pauses:
                 print(f"Provider paused: {platform} HTTP {code}; resume {resume or 'operator review'}")
             print(f"Health: {unresolved} unresolved ledger rows, {len(pauses)} active provider pauses")
-            return 1 if unresolved or pauses else 0
+            if args.config:
+                print(f"Schedule: {pending} due pending, {missed} unsatisfied overdue slots")
+            else:
+                print("Schedule not inspected; provide --config for due/overdue slot health.")
+            if binding_issue:
+                print(binding_issue)
+            return 1 if unresolved or pauses or missed or binding_issue else 0
         posts, demo_only, settings = load_schedule(config, include_settings=True)
         if maintenance:
             if demo_only:

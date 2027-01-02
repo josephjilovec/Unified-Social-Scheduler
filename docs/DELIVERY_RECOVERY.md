@@ -103,7 +103,7 @@ python social_media_scheduler.py --config schedule.local.json --resume-provider 
 - Capture scheduler stdout/stderr and exit codes in your existing OS monitor.
   Exit 1 flags unresolved ledger rows or active provider pauses even after a
   row becomes overdue; exit 2 flags configuration/lock/local problems.
-  Status is read-only and lists unresolved rows and active circuit waits.
+  Status is read-only and lists unresolved rows and active circuit waits. With explicit config and a finite lateness window, it also reports due pending and unsatisfied overdue slots (including never-claimed slots). Missing/uninitialized state returns unhealthy without creating a file; an existing empty ledger with no missed slots can report healthy. A slot with matching sent evidence is not reported missed.
   There is no automatic messaging, deployment or recovery by age.
 - A missing/unreadable or ambiguous provider response is not proof of delivery.
   The original ID must be reviewed. Only a valid nonblank remote ID is marked

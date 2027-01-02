@@ -219,7 +219,7 @@ def resume_provider(db, platform, evidence):
             raise
 
 
-def read_status(path):
+def read_status(path, missed_check=None):
     """Inspect an existing SQLite ledger without creating tables or migrating."""
     db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
     try:
@@ -228,6 +228,7 @@ def read_status(path):
         pauses = db.execute("SELECT platform,status_code,resume_at FROM provider_pauses ORDER BY platform").fetchall() if "provider_pauses" in tables else []
         active = [row for row in pauses if row[2] is None or datetime.fromisoformat(row[2]) > datetime.now(UTC)]
         unresolved = sum(row[1] != "sent" for row in rows)
-        return rows, active, unresolved
+        result = rows, active, unresolved
+        return (*result, missed_check(db)) if missed_check is not None else result
     finally:
         db.close()

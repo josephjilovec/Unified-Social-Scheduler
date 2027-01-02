@@ -128,6 +128,34 @@ s.run_scheduler([p],now,db=db,publisher=crash)
         self.assertEqual(r.returncode,1)
         self.assertIn("1 unresolved",r.stdout)
 
+    def test_status_distinguishes_missing_ledger_and_empty_healthy(self):
+        missing = Path(self.tmp.name)/"never-created.sqlite3"
+        cli=[sys.executable,str(ROOT/"social_media_scheduler.py"),"--status"]
+        missing_result=subprocess.run(cli+["--state",str(missing)],capture_output=True,text=True)
+        self.assertEqual(missing_result.returncode,1)
+        self.assertIn("uninitialized",missing_result.stdout)
+        self.assertFalse(missing.exists())
+        healthy=subprocess.run(cli+["--state",str(self.path)],capture_output=True,text=True)
+        self.assertEqual(healthy.returncode,0)
+        self.assertIn("0 unresolved",healthy.stdout)
+
+    def test_unattempted_overdue_slot_has_nonzero_health(self):
+        old=s.Post("missed","twitter",self.now-timedelta(hours=2),"missed fixture")
+        self.assertEqual(self.run_scheduler([old],lambda p:self.fail("overdue must not publish"),max_lateness_minutes=60),1)
+        schedule=json.loads(self.config.read_text())
+        schedule["settings"]["max_lateness_minutes"]=60
+        schedule["scheduled_posts"]=[{"id":old.id,"platform":old.platform,"content":old.content,"time":old.time.isoformat()}]
+        self.config.write_text(json.dumps(schedule))
+        r=subprocess.run([sys.executable,str(ROOT/"social_media_scheduler.py"),"--config",str(self.config),"--state",str(self.path),"--status"],capture_output=True,text=True)
+        self.assertEqual(r.returncode,1)
+        self.assertIn("1 unsatisfied overdue",r.stdout)
+        s.claim(self.db,old)
+        s.finish(self.db,old,"sent",remote_id="synthetic-id")
+        self.assertEqual(self.run_scheduler([old],lambda p:self.fail("already sent"),max_lateness_minutes=60),0)
+        edited=s.Post(old.id,old.platform,old.time,"changed fixture")
+        self.assertEqual(self.run_scheduler([edited],lambda p:self.fail("changed stale"),max_lateness_minutes=60),1)
+        self.assertIn("Account binding",r.stdout)
+
     def test_bind_refuses_incomplete_legacy_history_and_account_mismatch(self):
         self.db.execute("INSERT INTO deliveries(id,fingerprint,status,updated_at) VALUES('old','unknown','sent',?)",(self.now.isoformat(),))
         with self.assertRaisesRegex(ValueError,"legacy history"):

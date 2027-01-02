@@ -49,7 +49,7 @@ class SchedulerTests(unittest.TestCase):
         old = s.Post("old", "mastodon", NOW - timedelta(minutes=61), "old")
         publisher = Mock(return_value="remote")
         self.assertEqual(self.execute([old, POST], db=self.db, publisher=publisher,
-                                      max_lateness_minutes=60), 0)
+                                      max_lateness_minutes=60), 1)
         publisher.assert_called_once_with(POST)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM deliveries WHERE id='old'").fetchone()[0], 0)
         self.assertEqual(self.execute([old], db=self.db, publisher=publisher,
